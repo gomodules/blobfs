@@ -34,7 +34,15 @@ type ReaderOptions struct {
 	// which case it should not be called at all.
 	// asFunc allows drivers to expose driver-specific types;
 	// see Bucket.As for more details.
-	BeforeRead func(asFunc func(interface{}) bool) error
+	BeforeRead func(asFunc func(any) bool) error
+	// BufferSize changes the default size in bytes of the chunks that a
+	// parallel download fetches per request, if supported. Only used when a
+	// DownloaderAt download is performed; ignored otherwise.
+	BufferSize int
+	// MaxConcurrency changes the default number of parts fetched concurrently
+	// by a parallel download, if supported. Only used when a DownloaderAt
+	// download is performed; ignored otherwise.
+	MaxConcurrency int
 }
 
 // Reader reads an object from the blob.
@@ -47,7 +55,7 @@ type Reader interface {
 
 	// As allows drivers to expose driver-specific types;
 	// see Bucket.As for more details.
-	As(interface{}) bool
+	As(any) bool
 }
 
 // Downloader has an optional extra method for readers.
@@ -76,6 +84,10 @@ type WriterOptions struct {
 	BufferSize int
 	// MaxConcurrency changes the default concurrency for uploading parts.
 	MaxConcurrency int
+	// SizeHint, if positive, is an upper bound on the number of bytes that
+	// will be written. Drivers may use it to avoid allocating buffers larger
+	// than the blob. Bucket.WriteAll sets it.
+	SizeHint int
 	// CacheControl specifies caching attributes that services may use
 	// when serving the blob.
 	// https://developer.mozilla.org/en-US/docs/Web/HTTP/Headers/Cache-Control
@@ -109,7 +121,12 @@ type WriterOptions struct {
 	// which case it should not be called.
 	// asFunc allows drivers to expose driver-specific types;
 	// see Bucket.As for more details.
-	BeforeWrite func(asFunc func(interface{}) bool) error
+	BeforeWrite func(asFunc func(any) bool) error
+
+	// IfNotExist is used for conditional writes.
+	// When set to true, if a blob exists for the same key in the bucket, the write operation
+	// won't take place.
+	IfNotExist bool
 }
 
 // CopyOptions controls options for Copy.
@@ -117,7 +134,19 @@ type CopyOptions struct {
 	// BeforeCopy is a callback that must be called before initiating the Copy.
 	// asFunc allows drivers to expose driver-specific types;
 	// see Bucket.As for more details.
-	BeforeCopy func(asFunc func(interface{}) bool) error
+	BeforeCopy func(asFunc func(any) bool) error
+}
+
+// DeleteOptions controls options for Delete.
+type DeleteOptions struct {
+	// BeforeDelete is a callback that must be called exactly once before
+	// deleting, and may be used to apply a driver-specific precondition to the
+	// delete (for example a generation/version/ETag match, so the delete is
+	// refused if the object changed since it was observed). It is nil if the
+	// caller passed no hook.
+	// asFunc allows drivers to expose driver-specific types;
+	// see Bucket.As for more details.
+	BeforeDelete func(asFunc func(any) bool) error
 }
 
 // ReaderAttributes contains a subset of attributes about a blob that are
@@ -171,7 +200,7 @@ type Attributes struct {
 	// AsFunc allows drivers to expose driver-specific types;
 	// see Bucket.As for more details.
 	// If not set, no driver-specific types are supported.
-	AsFunc func(interface{}) bool
+	AsFunc func(any) bool
 }
 
 // ListOptions sets options for listing objects in the bucket.
@@ -202,7 +231,7 @@ type ListOptions struct {
 	// before the underlying service's list is executed.
 	// asFunc allows drivers to expose driver-specific types;
 	// see Bucket.As for more details.
-	BeforeList func(asFunc func(interface{}) bool) error
+	BeforeList func(asFunc func(any) bool) error
 }
 
 // ListObject represents a specific blob object returned from ListPaged.
@@ -223,7 +252,7 @@ type ListObject struct {
 	// AsFunc allows drivers to expose driver-specific types;
 	// see Bucket.As for more details.
 	// If not set, no driver-specific types are supported.
-	AsFunc func(interface{}) bool
+	AsFunc func(any) bool
 }
 
 // ListPage represents a page of results return from ListPaged.
@@ -252,12 +281,12 @@ type Bucket interface {
 
 	// As converts i to driver-specific types.
 	// See https://gocloud.dev/concepts/as/ for background information.
-	As(i interface{}) bool
+	As(i any) bool
 
 	// ErrorAs allows drivers to expose driver-specific types for returned
 	// errors.
 	// See https://gocloud.dev/concepts/as/ for background information.
-	ErrorAs(error, interface{}) bool
+	ErrorAs(error, any) bool
 
 	// Attributes returns attributes for the blob. If the specified object does
 	// not exist, Attributes must return an error for which ErrorCode returns
@@ -320,7 +349,8 @@ type Bucket interface {
 	// Delete deletes the object associated with key. If the specified object does
 	// not exist, Delete must return an error for which ErrorCode returns
 	// gcerrors.NotFound.
-	Delete(ctx context.Context, key string) error
+	// opts is guaranteed to be non-nil.
+	Delete(ctx context.Context, key string, opts *DeleteOptions) error
 
 	// SignedURL returns a URL that can be used to GET the blob for the duration
 	// specified in opts.Expiry. opts is guaranteed to be non-nil.
@@ -333,6 +363,17 @@ type Bucket interface {
 	// ErrorCode. There may be open readers or writers that will receive calls.
 	// It is up to the driver as to how these will be handled.
 	Close() error
+}
+
+// DownloaderAt is an optional interface for Bucket. If a driver implements it,
+// blob.Bucket.Download uses DownloadAt when the download destination is an
+// io.WriterAt, e.g. to fetch the object with a provider's parallel/ranged
+// downloader. Implementing it avoids the eager read that would otherwise be
+// issued via NewRangeReader and then discarded.
+//
+// If set, opts.BeforeRead is called once before the download begins.
+type DownloaderAt interface {
+	DownloadAt(ctx context.Context, key string, w io.WriterAt, opts *ReaderOptions) error
 }
 
 // SignedURLOptions sets options for SignedURL.
@@ -368,7 +409,7 @@ type SignedURLOptions struct {
 	// the underlying service's sign functionality.
 	// asFunc converts its argument to driver-specific types.
 	// See https://gocloud.dev/concepts/as/ for background information.
-	BeforeSign func(asFunc func(interface{}) bool) error
+	BeforeSign func(asFunc func(any) bool) error
 }
 
 // prefixedBucket implements Bucket by prepending prefix to all keys.
@@ -378,17 +419,32 @@ type prefixedBucket struct {
 }
 
 // NewPrefixedBucket returns a Bucket based on b with all keys modified to have
-// prefix.
+// prefix. If b implements DownloaderAt, so does the returned Bucket.
 func NewPrefixedBucket(b Bucket, prefix string) Bucket {
-	return &prefixedBucket{base: b, prefix: prefix}
+	pb := &prefixedBucket{base: b, prefix: prefix}
+	if d, ok := b.(DownloaderAt); ok {
+		return &prefixedDownloaderAtBucket{prefixedBucket: pb, d: d}
+	}
+	return pb
+}
+
+// prefixedDownloaderAtBucket is a prefixedBucket whose base implements DownloaderAt.
+type prefixedDownloaderAtBucket struct {
+	*prefixedBucket
+	d DownloaderAt
+}
+
+func (b *prefixedDownloaderAtBucket) DownloadAt(ctx context.Context, key string, w io.WriterAt, opts *ReaderOptions) error {
+	return b.d.DownloadAt(ctx, b.prefix+key, w, opts)
 }
 
 func (b *prefixedBucket) ErrorCode(err error) gcerrors.ErrorCode { return b.base.ErrorCode(err) }
-func (b *prefixedBucket) As(i interface{}) bool                  { return b.base.As(i) }
-func (b *prefixedBucket) ErrorAs(err error, i interface{}) bool  { return b.base.ErrorAs(err, i) }
+func (b *prefixedBucket) As(i any) bool                          { return b.base.As(i) }
+func (b *prefixedBucket) ErrorAs(err error, i any) bool          { return b.base.ErrorAs(err, i) }
 func (b *prefixedBucket) Attributes(ctx context.Context, key string) (*Attributes, error) {
 	return b.base.Attributes(ctx, b.prefix+key)
 }
+
 func (b *prefixedBucket) ListPaged(ctx context.Context, opts *ListOptions) (*ListPage, error) {
 	var myopts ListOptions
 	if opts != nil {
@@ -404,21 +460,26 @@ func (b *prefixedBucket) ListPaged(ctx context.Context, opts *ListOptions) (*Lis
 	}
 	return page, nil
 }
+
 func (b *prefixedBucket) NewRangeReader(ctx context.Context, key string, offset, length int64, opts *ReaderOptions) (Reader, error) {
 	return b.base.NewRangeReader(ctx, b.prefix+key, offset, length, opts)
 }
+
 func (b *prefixedBucket) NewTypedWriter(ctx context.Context, key, contentType string, opts *WriterOptions) (Writer, error) {
 	if key == "" {
 		return nil, errors.New("invalid key (empty string)")
 	}
 	return b.base.NewTypedWriter(ctx, b.prefix+key, contentType, opts)
 }
+
 func (b *prefixedBucket) Copy(ctx context.Context, dstKey, srcKey string, opts *CopyOptions) error {
 	return b.base.Copy(ctx, b.prefix+dstKey, b.prefix+srcKey, opts)
 }
-func (b *prefixedBucket) Delete(ctx context.Context, key string) error {
-	return b.base.Delete(ctx, b.prefix+key)
+
+func (b *prefixedBucket) Delete(ctx context.Context, key string, opts *DeleteOptions) error {
+	return b.base.Delete(ctx, b.prefix+key, opts)
 }
+
 func (b *prefixedBucket) SignedURL(ctx context.Context, key string, opts *SignedURLOptions) (string, error) {
 	return b.base.SignedURL(ctx, b.prefix+key, opts)
 }
@@ -431,31 +492,52 @@ type singleKeyBucket struct {
 }
 
 // NewSingleKeyBucket returns a Bucket based on b that always references key.
+// If b implements DownloaderAt, so does the returned Bucket.
 func NewSingleKeyBucket(b Bucket, key string) Bucket {
-	return &singleKeyBucket{base: b, key: key}
+	sb := &singleKeyBucket{base: b, key: key}
+	if d, ok := b.(DownloaderAt); ok {
+		return &singleKeyDownloaderAtBucket{singleKeyBucket: sb, d: d}
+	}
+	return sb
+}
+
+// singleKeyDownloaderAtBucket is a singleKeyBucket whose base implements DownloaderAt.
+type singleKeyDownloaderAtBucket struct {
+	*singleKeyBucket
+	d DownloaderAt
+}
+
+func (b *singleKeyDownloaderAtBucket) DownloadAt(ctx context.Context, _ string, w io.WriterAt, opts *ReaderOptions) error {
+	return b.d.DownloadAt(ctx, b.key, w, opts)
 }
 
 func (b *singleKeyBucket) ErrorCode(err error) gcerrors.ErrorCode { return b.base.ErrorCode(err) }
-func (b *singleKeyBucket) As(i interface{}) bool                  { return b.base.As(i) }
-func (b *singleKeyBucket) ErrorAs(err error, i interface{}) bool  { return b.base.ErrorAs(err, i) }
+func (b *singleKeyBucket) As(i any) bool                          { return b.base.As(i) }
+func (b *singleKeyBucket) ErrorAs(err error, i any) bool          { return b.base.ErrorAs(err, i) }
 func (b *singleKeyBucket) Attributes(ctx context.Context, _ string) (*Attributes, error) {
 	return b.base.Attributes(ctx, b.key)
 }
+
 func (b *singleKeyBucket) ListPaged(ctx context.Context, opts *ListOptions) (*ListPage, error) {
-	return nil, errors.New("List not supported for SingleKey buckets")
+	return nil, errors.New("List not supported for SingleKey buckets") // nolint
 }
+
 func (b *singleKeyBucket) NewRangeReader(ctx context.Context, _ string, offset, length int64, opts *ReaderOptions) (Reader, error) {
 	return b.base.NewRangeReader(ctx, b.key, offset, length, opts)
 }
+
 func (b *singleKeyBucket) NewTypedWriter(ctx context.Context, _, contentType string, opts *WriterOptions) (Writer, error) {
 	return b.base.NewTypedWriter(ctx, b.key, contentType, opts)
 }
+
 func (b *singleKeyBucket) Copy(ctx context.Context, dstKey, _ string, opts *CopyOptions) error {
 	return b.base.Copy(ctx, dstKey, b.key, opts)
 }
-func (b *singleKeyBucket) Delete(ctx context.Context, _ string) error {
-	return b.base.Delete(ctx, b.key)
+
+func (b *singleKeyBucket) Delete(ctx context.Context, _ string, opts *DeleteOptions) error {
+	return b.base.Delete(ctx, b.key, opts)
 }
+
 func (b *singleKeyBucket) SignedURL(ctx context.Context, _ string, opts *SignedURLOptions) (string, error) {
 	return b.base.SignedURL(ctx, b.key, opts)
 }
