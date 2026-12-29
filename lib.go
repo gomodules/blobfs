@@ -14,9 +14,7 @@ import (
 	"path"
 	"strings"
 
-	"github.com/aws/aws-sdk-go/aws"
 	"github.com/pkg/errors"
-	gcaws "gocloud.dev/aws"
 	"gocloud.dev/blob"
 	_ "gocloud.dev/blob/fileblob"
 	_ "gocloud.dev/blob/memblob"
@@ -263,36 +261,32 @@ func (fs *BlobFS) openBucket(ctx context.Context, dir string) (*blob.Bucket, err
 		return nil, err
 	}
 	if u.Scheme == s3blob.Scheme {
-		sess, rest, err := gcaws.NewSessionFromURLParams(u.Query())
-		if err != nil {
-			return nil, fmt.Errorf("open bucket %v: %v", u, err)
-		}
-		configProvider := &gcaws.ConfigOverrider{
-			Base: sess,
-		}
-		overrideCfg, err := gcaws.ConfigFromURLParams(rest)
-		if err != nil {
-			return nil, fmt.Errorf("open bucket %v: %v", u, err)
-		}
-
 		var insecureTLS bool
-		if overrideCfg.Endpoint != nil {
-			u, err := url.Parse(*overrideCfg.Endpoint)
+		if endpoint := u.Query().Get("endpoint"); endpoint != "" {
+			eu, err := url.Parse(endpoint)
 			if err != nil {
 				return nil, err
 			}
 			// use InsecureSkipVerify, if IP address is used for baseURL host
-			if ip := net.ParseIP(u.Hostname()); ip != nil && u.Scheme == "https" {
+			if ip := net.ParseIP(eu.Hostname()); ip != nil && eu.Scheme == "https" {
 				insecureTLS = true
 			}
 		}
-		if err := configureTLS(overrideCfg, fs.CACert, insecureTLS); err != nil {
+		tlsConfig, err := newTLSConfig(fs.CACert, insecureTLS)
+		if err != nil {
 			return nil, err
 		}
 
-		configProvider.Configs = append(configProvider.Configs, overrideCfg)
-
-		bucket, err = s3blob.OpenBucket(ctx, configProvider, u.Host, nil)
+		// Use a private mux, so that the TLS settings apply only to this BlobFS
+		// and not to every s3:// bucket opened in the process.
+		mux := new(blob.URLMux)
+		mux.RegisterBucket(s3blob.Scheme, new(s3blob.URLOpener))
+		mux.SetOptions(&blob.URLOpenerOptions{
+			ConfigureHTTPTransport: func(_ string, t *http.Transport) {
+				t.TLSClientConfig = tlsConfig
+			},
+		})
+		bucket, err = mux.OpenBucket(ctx, fs.storageURL)
 		if err != nil {
 			return nil, err
 		}
@@ -318,24 +312,18 @@ func extractStorageType(storageURL string) string {
 	return u.Scheme
 }
 
-func configureTLS(config *aws.Config, caCert []byte, insecureTLS bool) error {
+func newTLSConfig(caCert []byte, insecureTLS bool) (*tls.Config, error) {
 	tlsConfig := &tls.Config{
 		InsecureSkipVerify: insecureTLS,
 	}
 	if caCert != nil {
 		caCertPool := x509.NewCertPool()
 		if ok := caCertPool.AppendCertsFromPEM(caCert); !ok {
-			return fmt.Errorf("failed to parse CA certificate")
+			return nil, fmt.Errorf("failed to parse CA certificate")
 		}
 		tlsConfig.RootCAs = caCertPool
 	}
-	defaultHTTPTransport := http.DefaultTransport.(*http.Transport).Clone()
-	defaultHTTPTransport.TLSClientConfig = tlsConfig
-
-	config.HTTPClient = &http.Client{
-		Transport: defaultHTTPTransport,
-	}
-	return nil
+	return tlsConfig, nil
 }
 
 func CreateBucketURL(bucketURL, endpoint, region string) string {
